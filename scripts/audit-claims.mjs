@@ -24,7 +24,8 @@
  *    - Verifies that KNOWTHANKYEW_PORTFOLIO_MASTER_BRIEF.md accurately reflects current privacy-telemetry test inventory.
  */
 
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, statSync, realpathSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1674,6 +1675,144 @@ export function auditPortfolioMasterBrief(
   return true;
 }
 
+const CONSUMER_BUNDLE_OTLP_EXPORT_REGEX = /\bexportToOtlp\b/;
+const CONSUMER_BUNDLE_V1_TRACES_REGEX = /\/v1\/traces\b/i;
+const CONSUMER_BUNDLE_OTLP_FETCH_REGEX =
+  /(?:^|[^\w$])(?:(?:window|globalThis|self)\s*\.\s*)?fetch\s*(?:\?\.\s*)?\(\s*(?:new\s+URL\s*\(\s*)?['"`]https?:\/\/[^'"`\s]+['"`]/i;
+
+function collectConsumerJsFiles(targetPath, seenRealPaths, outFiles) {
+  if (!existsSync(targetPath)) return;
+  const realTarget = realpathSync(targetPath);
+  const st = statSync(realTarget);
+  if (st.isDirectory()) {
+    for (const entry of readdirSync(realTarget, { withFileTypes: true })) {
+      const childPath = resolve(realTarget, entry.name);
+      if (entry.isDirectory()) {
+        collectConsumerJsFiles(childPath, seenRealPaths, outFiles);
+      } else if (entry.name.endsWith('.js')) {
+        const realChild = realpathSync(childPath);
+        if (!seenRealPaths.has(realChild)) {
+          seenRealPaths.add(realChild);
+          outFiles.push(realChild);
+        }
+      }
+    }
+  } else if (realTarget.endsWith('.js') && !seenRealPaths.has(realTarget)) {
+    seenRealPaths.add(realTarget);
+    outFiles.push(realTarget);
+  }
+}
+
+/**
+ * Audit 8: Consumer Bundle Isolation (Tree-Shaking & Active OTLP Exporter Elimination)
+ */
+export function auditConsumerBundleIsolation(
+  errors = [],
+  { overrideBundleCode, overrideConsumerBundlePaths } = {}
+) {
+  const targets = [];
+
+  if (typeof overrideBundleCode === 'string') {
+    targets.push({ label: 'overrideBundleCode', code: overrideBundleCode });
+  } else {
+    const seenRealPaths = new Set();
+    const bundleFiles = [];
+
+    if (Array.isArray(overrideConsumerBundlePaths)) {
+      for (const candidatePath of overrideConsumerBundlePaths) {
+        if (typeof candidatePath === 'string') {
+          collectConsumerJsFiles(candidatePath, seenRealPaths, bundleFiles);
+        }
+      }
+    } else if (existsSync(DEV_ROOT)) {
+      const realRepoRoot = realpathSync(REPO_ROOT);
+      const seenRepoRoots = new Set([realRepoRoot]);
+      for (const entry of readdirSync(DEV_ROOT, { withFileTypes: true })) {
+        const candidateRepo = resolve(DEV_ROOT, entry.name);
+        if (!existsSync(candidateRepo)) continue;
+        let realCandidateRepo;
+        try {
+          realCandidateRepo = realpathSync(candidateRepo);
+        } catch {
+          continue;
+        }
+        if (seenRepoRoots.has(realCandidateRepo)) continue;
+        try {
+          if (!statSync(realCandidateRepo).isDirectory()) continue;
+        } catch {
+          continue;
+        }
+        seenRepoRoots.add(realCandidateRepo);
+        const assetsDir = resolve(realCandidateRepo, 'dist', 'assets');
+        collectConsumerJsFiles(assetsDir, seenRealPaths, bundleFiles);
+      }
+    }
+
+    if (bundleFiles.length === 0) {
+      return false;
+    }
+
+    for (const filePath of bundleFiles) {
+      targets.push({
+        label: filePath.startsWith(DEV_ROOT + '/') ? filePath.slice(DEV_ROOT.length + 1) : filePath,
+        code: readFileSync(filePath, 'utf-8'),
+      });
+    }
+  }
+
+  for (const { label, code } of targets) {
+    if (CONSUMER_BUNDLE_OTLP_EXPORT_REGEX.test(code)) {
+      errors.push(
+        `Consumer bundle isolation violation in ${label}: forbidden OTLP exporter symbol "exportToOtlp" retained.`
+      );
+    }
+    if (CONSUMER_BUNDLE_V1_TRACES_REGEX.test(code)) {
+      errors.push(
+        `Consumer bundle isolation violation in ${label}: forbidden OTLP collector path "/v1/traces" retained.`
+      );
+    }
+    const fetchMatch = code.match(CONSUMER_BUNDLE_OTLP_FETCH_REGEX);
+    if (fetchMatch) {
+      errors.push(
+        `Consumer bundle isolation violation in ${label}: uneliminated OTLP collector fetch call retained (${fetchMatch[0].trim()}).`
+      );
+    }
+  }
+
+  return true;
+}
+
+export function auditTestSuiteExecution(errors, options = {}) {
+  const { runTestCommand, skipTestExecution = false } = options;
+  if (
+    !runTestCommand &&
+    (skipTestExecution || process.env.VITEST || process.env.KTY_AUDIT_RUNNING_TESTS === '1')
+  ) {
+    return false;
+  }
+
+  const res = runTestCommand
+    ? runTestCommand()
+    : spawnSync('npm', ['test'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf-8',
+        env: { ...process.env, KTY_AUDIT_RUNNING_TESTS: '1' },
+      });
+
+  if (res.error) {
+    errors.push(`Test Suite Execution Gate failed to launch \`npm test\`: ${res.error.message}`);
+    return true;
+  }
+
+  if (res.status !== 0) {
+    const details = (res.stderr || res.stdout || '').trim().split('\n').slice(-10).join(' | ');
+    errors.push(
+      `Test Suite Execution Gate failed: \`npm test\` exited with status ${res.status}${details ? ` (${details})` : ''}`
+    );
+  }
+  return true;
+}
+
 /**
  * Main execution CLI
  */
@@ -1686,14 +1825,16 @@ export function runAllAudits(options = {}) {
   auditVocabulary(errors);
   auditCentralPackageManagement(errors);
   const briefChecked = auditPortfolioMasterBrief(errors, options);
+  const consumerBundlesChecked = auditConsumerBundleIsolation(errors, options);
+  const testsExecuted = auditTestSuiteExecution(errors, options);
 
-  return { errors, briefChecked };
+  return { errors, briefChecked, consumerBundlesChecked, testsExecuted };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   console.log('=== Privacy Telemetry Claims, Architecture & Parity Audit ===\n');
   const requireBrief = process.argv.includes('--require-brief');
-  const { errors, briefChecked } = runAllAudits({ requireBrief });
+  const { errors, briefChecked, consumerBundlesChecked, testsExecuted } = runAllAudits({ requireBrief });
 
   if (errors.length > 0) {
     console.error(`[FAIL] Found ${errors.length} claims / architectural invariant violation(s):`);
@@ -1714,6 +1855,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.log('  ✓ Portfolio Master Brief parity verified');
   } else {
     console.log('  - Portfolio Master Brief check skipped (isolated CI)');
+  }
+  if (consumerBundlesChecked) {
+    console.log('  ✓ Consumer bundle isolation verified (zero active OTLP exporter markers in dist/assets/*.js)');
+  } else {
+    console.log('  - Consumer bundle isolation check skipped (no sibling dist/assets/*.js bundles built locally)');
+  }
+  if (testsExecuted) {
+    console.log('  ✓ Full test suite (`npm test`) executed and exited 0');
   }
   process.exit(0);
 }

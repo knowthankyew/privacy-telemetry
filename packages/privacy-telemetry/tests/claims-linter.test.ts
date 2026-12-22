@@ -1,6 +1,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { build as viteBuild } from 'vite';
 import { describe, it, expect } from 'vitest';
 import {
   auditZeroEgress,
@@ -10,10 +11,12 @@ import {
   auditVocabulary,
   auditCentralPackageManagement,
   auditPortfolioMasterBrief,
+  auditConsumerBundleIsolation,
+  auditTestSuiteExecution,
 } from '../../../scripts/audit-claims.mjs';
 
 describe('Privacy Telemetry Claims & Invariant Linter Suite', () => {
-  it('enforces zero-egress air-gap and default memory_only invariants', () => {
+  it('enforces zero-egress air-gap and default memory_only invariants', async () => {
     const errors: string[] = [];
     auditZeroEgress(errors);
     expect(errors).toEqual([]);
@@ -93,6 +96,93 @@ describe('Privacy Telemetry Claims & Invariant Linter Suite', () => {
       expect(workerViolations).toHaveLength(1);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+
+    // Consumer bundle isolation: synthetic markers fail closed, clean bundle passes, missing dist skips cleanly
+    const plantedBundleErrors: string[] = [];
+    const plantedChecked = auditConsumerBundleIsolation(plantedBundleErrors, {
+      overrideBundleCode:
+        'export function send() { exportToOtlp("https://otel.example/v1/traces"); return fetch("https://otel.example/v1/traces", { method: "POST" }); }',
+    });
+    expect(plantedChecked).toBe(true);
+    expect(plantedBundleErrors.some((e) => e.includes('exportToOtlp'))).toBe(true);
+    expect(plantedBundleErrors.some((e) => e.includes('/v1/traces'))).toBe(true);
+    expect(plantedBundleErrors.some((e) => e.includes('uneliminated OTLP collector fetch call'))).toBe(true);
+
+    const cleanBundleErrors: string[] = [];
+    const cleanChecked = auditConsumerBundleIsolation(cleanBundleErrors, {
+      overrideBundleCode: 'export const telemetry = { mode: "memory_only", networkEgress: "deny" };',
+    });
+    expect(cleanChecked).toBe(true);
+    expect(cleanBundleErrors).toEqual([]);
+
+    const missingDistErrors: string[] = [];
+    const missingDistChecked = auditConsumerBundleIsolation(missingDistErrors, {
+      overrideConsumerBundlePaths: ['/nonexistent/consumer-repo/dist/assets'],
+    });
+    expect(missingDistChecked).toBe(false);
+    expect(missingDistErrors).toEqual([]);
+
+    // Real Vite/Rolldown tree-shaken consumer bundle verification against built package dist
+    const distEntry = resolve(import.meta.dirname, '../dist/index.js');
+    const bundleTempDir = mkdtempSync(join(tmpdir(), 'kty-bundle-isolation-'));
+    try {
+      const cleanConsumerAssets = join(bundleTempDir, 'clean-dist', 'assets');
+      mkdirSync(cleanConsumerAssets, { recursive: true });
+      const cleanEntry = join(bundleTempDir, 'clean-consumer.js');
+      writeFileSync(
+        cleanEntry,
+        `import { TelemetryManager } from ${JSON.stringify(distEntry)};\nconst mgr = new TelemetryManager();\nmgr.startSpan('scan_started', { action: 'scan_started' }).end('OK');\nexport const claims = mgr.getPrivacyClaims();\n`
+      );
+      const cleanBuild = await viteBuild({
+        root: bundleTempDir,
+        logLevel: 'silent',
+        build: {
+          write: false,
+          minify: false,
+          lib: { entry: cleanEntry, formats: ['es'], fileName: 'clean-bundle' },
+        },
+      });
+      const cleanOutput = Array.isArray(cleanBuild) ? cleanBuild[0].output[0].code : '';
+      expect(cleanOutput.includes('exportToOtlp')).toBe(false);
+      writeFileSync(join(cleanConsumerAssets, 'index-clean.js'), cleanOutput);
+
+      const realCleanBundleErrors: string[] = [];
+      const realCleanChecked = auditConsumerBundleIsolation(realCleanBundleErrors, {
+        overrideConsumerBundlePaths: [cleanConsumerAssets],
+      });
+      expect(realCleanChecked).toBe(true);
+      expect(realCleanBundleErrors).toEqual([]);
+
+      const plantedConsumerAssets = join(bundleTempDir, 'planted-dist', 'assets');
+      mkdirSync(plantedConsumerAssets, { recursive: true });
+      const plantedEntry = join(bundleTempDir, 'planted-consumer.js');
+      writeFileSync(
+        plantedEntry,
+        `import * as telemetryPkg from ${JSON.stringify(distEntry)};\nglobalThis.__plantedPkg = telemetryPkg;\nexport function leak() {\n  return telemetryPkg.exportToOtlp('https://otel.example/v1/traces', {\n    id: 'span-1',\n    name: 'scan_started',\n    startTime: 1000,\n    status: 'OK',\n    attributes: {},\n    events: [],\n  });\n}\n`
+      );
+      const plantedBuild = await viteBuild({
+        root: bundleTempDir,
+        logLevel: 'silent',
+        build: {
+          write: false,
+          minify: false,
+          lib: { entry: plantedEntry, formats: ['es'], fileName: 'planted-bundle' },
+        },
+      });
+      const plantedOutput = Array.isArray(plantedBuild) ? plantedBuild[0].output[0].code : '';
+      expect(plantedOutput.includes('exportToOtlp')).toBe(true);
+      writeFileSync(join(plantedConsumerAssets, 'index-planted.js'), plantedOutput);
+
+      const realPlantedBundleErrors: string[] = [];
+      const realPlantedChecked = auditConsumerBundleIsolation(realPlantedBundleErrors, {
+        overrideConsumerBundlePaths: [plantedConsumerAssets],
+      });
+      expect(realPlantedChecked).toBe(true);
+      expect(realPlantedBundleErrors.some((e) => e.includes('exportToOtlp'))).toBe(true);
+      expect(realPlantedBundleErrors.some((e) => e.includes('/v1/traces'))).toBe(true);
+    } finally {
+      rmSync(bundleTempDir, { recursive: true, force: true });
     }
   });
 
@@ -929,5 +1019,20 @@ describe('Privacy Telemetry Claims & Invariant Linter Suite', () => {
     expect(
       escapedCtorErrors.some((e) => e.includes('PrivacyOptions.NetworkEgress must default to "deny".'))
     ).toBe(true);
+
+    // 7. Test-suite execution gate fails closed when `npm test` exits non-zero and passes on 0.
+    const failingTestGateErrors: string[] = [];
+    const ranFail = auditTestSuiteExecution(failingTestGateErrors, {
+      runTestCommand: () => ({ status: 1, stdout: '', stderr: '1 failed' }),
+    });
+    expect(ranFail).toBe(true);
+    expect(failingTestGateErrors.some((e) => e.includes('exited with status 1'))).toBe(true);
+
+    const passingTestGateErrors: string[] = [];
+    const ranPass = auditTestSuiteExecution(passingTestGateErrors, {
+      runTestCommand: () => ({ status: 0, stdout: '82 passed', stderr: '' }),
+    });
+    expect(ranPass).toBe(true);
+    expect(passingTestGateErrors).toEqual([]);
   });
 });

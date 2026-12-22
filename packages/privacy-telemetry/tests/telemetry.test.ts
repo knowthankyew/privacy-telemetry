@@ -283,10 +283,10 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
   });
 
   it('Invariant 7: Direct exportToOtlp enforces allowlist and value hygiene before fetch', async () => {
-    const capturedBodies: string[] = [];
+    const capturedFetches: Array<{ url: string; method?: string; body?: unknown }> = [];
     const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
-      if (init?.body) capturedBodies.push(init.body);
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
       return { ok: true } as Response;
     }) as typeof fetch;
 
@@ -305,8 +305,8 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
         events: [],
       });
 
-      expect(capturedBodies.length).toBe(1);
-      const parsed = JSON.parse(capturedBodies[0]);
+      expect(capturedFetches.length).toBe(1);
+      const parsed = JSON.parse(String(capturedFetches[0].body));
       const attrs = parsed.resourceSpans[0].scopeSpans[0].spans[0].attributes as Array<{
         key: string;
         value: { stringValue?: string };
@@ -426,14 +426,14 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
   it('Invariant 10: Preserves long rule_ids CSV and digest markers across repeated sanitization and OTLP export', async () => {
     const longRuleIds = Array.from({ length: 5 }, (_, i) => `hmac:${String(i).repeat(59).slice(0, 59)}`);
     const expectedCsv = longRuleIds.join(',');
-    const capturedBodies: string[] = [];
+    const capturedFetches: Array<{ url: string; method?: string; body?: unknown }> = [];
     let resolveFetch!: () => void;
     const fetchDispatched = new Promise<void>((resolve) => {
       resolveFetch = resolve;
     });
     const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
-      if (init?.body) capturedBodies.push(init.body);
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
       resolveFetch();
       return { ok: true } as Response;
     }) as typeof fetch;
@@ -473,8 +473,8 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
       expect(buffered.attributes.rule_ids).toBe(expectedCsv);
       expect(String(buffered.attributes.status)).toMatch(/^\[TRUNCATED_HASH_[a-f0-9]{8}\]$/);
 
-      expect(capturedBodies.length).toBe(1);
-      const parsed = JSON.parse(capturedBodies[0]);
+      expect(capturedFetches.length).toBe(1);
+      const parsed = JSON.parse(String(capturedFetches[0].body));
       const attrs = parsed.resourceSpans[0].scopeSpans[0].spans[0].attributes as Array<{
         key: string;
         value: { stringValue?: string };
@@ -724,14 +724,14 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
     expect(statueAttrs.job_id).toBe('[REDACTED_SENSITIVE_VALUE]');
 
     // Default serviceName ("knowthankyew-app") must export unredacted as resource service.name
-    const capturedBodies: string[] = [];
+    const capturedFetches: Array<{ url: string; method?: string; body?: unknown }> = [];
     let resolveFetch!: () => void;
     const fetchDispatched = new Promise<void>((resolve) => {
       resolveFetch = resolve;
     });
     const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
-      if (init?.body) capturedBodies.push(init.body);
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
       resolveFetch();
       return { ok: true } as Response;
     }) as typeof fetch;
@@ -759,8 +759,8 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
       }
 
-      expect(capturedBodies).toHaveLength(1);
-      const parsed = JSON.parse(capturedBodies[0]);
+      expect(capturedFetches).toHaveLength(1);
+      const parsed = JSON.parse(String(capturedFetches[0].body));
       const svcAttr = parsed.resourceSpans[0].resource.attributes.find(
         (a: { key: string; value: { stringValue?: string } }) => a.key === 'service.name'
       );
@@ -808,17 +808,15 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
     expect(sanitize({ job_id: 'job-123-45-6789' }).job_id).toBe('[REDACTED_SENSITIVE_VALUE]');
 
     // 3. OTLP span names must be redacted when unsafe and preserved when allowRawPayloads=true
-    const capturedBodies: string[] = [];
+    const capturedFetches: Array<{ url: string; method?: string; body?: unknown }> = [];
     let resolveDispatches!: () => void;
     const twoDispatchesDone = new Promise<void>((resolve) => {
       resolveDispatches = resolve;
     });
     const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
-      if (init?.body) {
-        capturedBodies.push(init.body);
-        if (capturedBodies.length >= 2) resolveDispatches();
-      }
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
+      if (capturedFetches.length >= 2) resolveDispatches();
       return { ok: true } as Response;
     }) as typeof fetch;
 
@@ -842,7 +840,8 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
       });
 
       await twoDispatchesDone;
-      const parsedPayloads = capturedBodies.map((raw) => JSON.parse(raw));
+      expect(capturedFetches).toHaveLength(2);
+      const parsedPayloads = capturedFetches.map((entry) => JSON.parse(String(entry.body)));
       const expectedDirectSpanId = sha256Hex('kty:span:span-direct').slice(0, 16);
       const expectedDirectTraceId = sha256Hex('kty:trace:span-direct').slice(0, 32);
       const directParsed = parsedPayloads.find(
@@ -900,10 +899,10 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
   });
 
   it('re-sanitizes custom sanitizeAttributes output inside exportToOtlp when allowRawPayloads is false', async () => {
-    const capturedBodies: string[] = [];
+    const capturedFetches: Array<{ url: string; method?: string; body?: unknown }> = [];
     const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
-      if (init?.body) capturedBodies.push(init.body);
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
       return { ok: true } as Response;
     }) as typeof fetch;
 
@@ -950,9 +949,9 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
         ['regular_hours']
       );
 
-      expect(capturedBodies).toHaveLength(2);
+      expect(capturedFetches).toHaveLength(2);
       const firstAttrs = Object.fromEntries(
-        JSON.parse(capturedBodies[0]).resourceSpans[0].scopeSpans[0].spans[0].attributes.map(
+        JSON.parse(String(capturedFetches[0].body)).resourceSpans[0].scopeSpans[0].spans[0].attributes.map(
           (a: { key: string; value: Record<string, unknown> }) => [a.key, a.value]
         )
       );
@@ -961,7 +960,7 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
       expect(firstAttrs.status).toEqual({ stringValue: 'OK' });
 
       const secondAttrs = Object.fromEntries(
-        JSON.parse(capturedBodies[1]).resourceSpans[0].scopeSpans[0].spans[0].attributes.map(
+        JSON.parse(String(capturedFetches[1].body)).resourceSpans[0].scopeSpans[0].spans[0].attributes.map(
           (a: { key: string; value: Record<string, unknown> }) => [a.key, a.value]
         )
       );
@@ -1154,10 +1153,10 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
     });
 
     // exportToOtlp enforces the same closed-schema and tenant-redaction rules
-    const capturedBodies: string[] = [];
+    const capturedFetches: Array<{ url: string; method?: string; body?: unknown }> = [];
     const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
-      if (init?.body) capturedBodies.push(init.body);
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
       return { ok: true } as Response;
     }) as typeof fetch;
     try {
@@ -1179,10 +1178,11 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
         ['tenant'],
         { tenant: ['ACME_CORP'] }
       );
-      expect(capturedBodies).toHaveLength(1);
-      expect(capturedBodies[0]).not.toContain('ACME_CORP');
-      expect(capturedBodies[0]).not.toContain('tenant');
-      const attrs = JSON.parse(capturedBodies[0]).resourceSpans[0].scopeSpans[0].spans[0].attributes;
+      expect(capturedFetches).toHaveLength(1);
+      const bodyStr = String(capturedFetches[0].body);
+      expect(bodyStr).not.toContain('ACME_CORP');
+      expect(bodyStr).not.toContain('tenant');
+      const attrs = JSON.parse(bodyStr).resourceSpans[0].scopeSpans[0].spans[0].attributes;
       expect(attrs.find((a: { key: string }) => a.key === 'tenant')).toBeUndefined();
       expect(attrs.find((a: { key: string }) => a.key === '[REDACTED_KEY]')).toBeUndefined();
     } finally {
@@ -1192,11 +1192,23 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
     // 2. Getter-triggered burn() inside end() or recordAuditEvent() runs in fresh realms and prevents repopulation or OTLP export
     await runCoreRealmScenario(`
       const fetchCallsAfterGetterBurn = [];
-      globalThis.fetch = async (_url, init) => {
-        if (init?.body) fetchCallsAfterGetterBurn.push(init.body);
+      globalThis.fetch = async (url, init) => {
+        fetchCallsAfterGetterBurn.push({ url: String(url), method: init?.method, body: init?.body });
         return { ok: true };
       };
       const { TelemetryManager: IsolatedTM } = core;
+      // Positive control: unburned allow_otlp manager triggers the exact same fetch spy
+      const controlMgr = new IsolatedTM({
+        mode: 'otlp',
+        otlpEndpoint: 'http://localhost:4318/v1/traces',
+        networkEgress: 'allow_otlp',
+        burnEnabled: true,
+      });
+      controlMgr.startSpan('scan_started', { action: 'scan' }).end('OK');
+      await Promise.resolve();
+      assert.equal(fetchCallsAfterGetterBurn.length, 1);
+      fetchCallsAfterGetterBurn.length = 0;
+
       const mgrA = new IsolatedTM({
         mode: 'otlp',
         otlpEndpoint: 'http://localhost:4318/v1/traces',
@@ -1242,8 +1254,8 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
     // 3. Enforce networkEgress === 'allow_otlp', audit summary catalog, preparation error boundary, and pre-fetch burn checks
     await runCoreRealmScenario(`
       const egressFetchCalls = [];
-      globalThis.fetch = async (_url, init) => {
-        if (init?.body) egressFetchCalls.push(init.body);
+      globalThis.fetch = async (url, init) => {
+        egressFetchCalls.push({ url: String(url), method: init?.method, body: init?.body });
         return { ok: true };
       };
       const {
@@ -1309,7 +1321,7 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
         ['loss', 'step']
       );
       assert.equal(egressFetchCalls.length, 1);
-      const numericAttrs = JSON.parse(egressFetchCalls[0]).resourceSpans[0].scopeSpans[0].spans[0].attributes;
+      const numericAttrs = JSON.parse(String(egressFetchCalls[0].body)).resourceSpans[0].scopeSpans[0].spans[0].attributes;
       assert.deepEqual(numericAttrs.find((a) => a.key === 'loss')?.value, { doubleValue: 1e30 });
       assert.deepEqual(numericAttrs.find((a) => a.key === 'step')?.value, { intValue: 42 });
       egressFetchCalls.length = 0;
@@ -1365,6 +1377,7 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
       allowedOtlpMgr.startSpan('scan_started', { review_channel: 'approved' }).end('OK');
       assert.equal(domainReads, 1);
       assert.equal(egressFetchCalls.length, 1);
+      egressFetchCalls.length = 0;
 
       const burningDomain = Object.defineProperty({}, 'review_channel', {
         enumerable: true,
@@ -1391,17 +1404,28 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
         ['review_channel'],
         burningDomain
       );
-      assert.equal(egressFetchCalls.length, 1);
+      assert.equal(egressFetchCalls.length, 0);
     `);
 
     // Final shouldAbort callback that burns the realm and returns false must still prevent fetch.
     await runCoreRealmScenario(`
       const fetchCalls = [];
-      globalThis.fetch = async (_url, init) => {
-        if (init?.body) fetchCalls.push(init.body);
+      globalThis.fetch = async (url, init) => {
+        fetchCalls.push({ url: String(url), method: init?.method, body: init?.body });
         return { ok: true };
       };
-      const { exportToOtlp: isolatedExport, markHardBurned: isolatedHardBurn } = core;
+      const { TelemetryManager: ControlTM, exportToOtlp: isolatedExport, markHardBurned: isolatedHardBurn } = core;
+      // Positive control: unburned allow_otlp manager triggers the exact same fetch spy
+      const controlMgr = new ControlTM({
+        mode: 'otlp',
+        otlpEndpoint: 'http://localhost:4318/v1/traces',
+        networkEgress: 'allow_otlp',
+      });
+      controlMgr.startSpan('scan_started', { action: 'scan_started' }).end('OK');
+      await Promise.resolve();
+      assert.equal(fetchCalls.length, 1);
+      fetchCalls.length = 0;
+
       let abortChecks = 0;
       await isolatedExport(
         'http://localhost:4318/v1/traces',
@@ -1611,12 +1635,10 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
     );
 
     // 3. Separate valid OTLP 32-hex traceId & 16-hex spanId + direct exportToOtlp PII domain check.
-    const captured: Array<Record<string, unknown>> = [];
+    const capturedFetches: Array<{ url: string; method?: string; body?: unknown }> = [];
     const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-      if (init?.body && typeof init.body === 'string') {
-        captured.push(JSON.parse(init.body) as Record<string, unknown>);
-      }
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
       return { ok: true } as Response;
     }) as typeof fetch;
 
@@ -1668,7 +1690,8 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
         { review_channel: ['jane@example.com', 'hmac:0123456789abcdef'] }
       );
 
-      expect(captured).toHaveLength(3);
+      expect(capturedFetches).toHaveLength(3);
+      const captured = capturedFetches.map((entry) => JSON.parse(String(entry.body)) as Record<string, unknown>);
       const span1 = (captured[0] as {
         resourceSpans: Array<{
           scopeSpans: Array<{
@@ -1795,19 +1818,9 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
     }
 
     const origFetch = globalThis.fetch;
-    const sentPayloads: Array<{
-      resourceSpans: Array<{
-        scopeSpans: Array<{
-          spans: Array<{ attributes: Array<{ key: string; value: { stringValue: string } }> }>;
-        }>;
-      }>;
-    }> = [];
-    let fetchCalls = 0;
-    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-      fetchCalls++;
-      if (init?.body && typeof init.body === 'string') {
-        sentPayloads.push(JSON.parse(init.body));
-      }
+    const capturedFetches: Array<{ url: string; method?: string; body?: unknown }> = [];
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
       return { ok: true } as Response;
     }) as typeof fetch;
 
@@ -1832,12 +1845,19 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
         false,
         ['app.version']
       );
-      expect(fetchCalls).toBe(1);
-      expect(sentPayloads[0].resourceSpans[0].scopeSpans[0].spans[0].attributes).toContainEqual({
+      expect(capturedFetches).toHaveLength(1);
+      const sentPayload = JSON.parse(String(capturedFetches[0].body)) as {
+        resourceSpans: Array<{
+          scopeSpans: Array<{
+            spans: Array<{ attributes: Array<{ key: string; value: { stringValue: string } }> }>;
+          }>;
+        }>;
+      };
+      expect(sentPayload.resourceSpans[0].scopeSpans[0].spans[0].attributes).toContainEqual({
         key: 'statute_code',
         value: { stringValue: REDACTED_SENSITIVE_VALUE },
       });
-      expect(sentPayloads[0].resourceSpans[0].scopeSpans[0].spans[0].attributes).toContainEqual({
+      expect(sentPayload.resourceSpans[0].scopeSpans[0].spans[0].attributes).toContainEqual({
         key: 'app.version',
         value: { stringValue: REDACTED_SENSITIVE_VALUE },
       });
@@ -1865,7 +1885,7 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
           }
         )
       ).resolves.toBeUndefined();
-      expect(fetchCalls).toBe(1);
+      expect(capturedFetches).toHaveLength(1);
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -1896,13 +1916,10 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
   });
 
   it('R17 Hardening: preserves ID case when hashing, protects storage from frozen snapshots, and clears audit log cleanly', async () => {
-    const capturedSpans: Array<{ traceId: string; spanId: string }> = [];
+    const capturedFetches: Array<{ url: string; method?: string; body?: unknown }> = [];
     const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-      const payload = JSON.parse(String(init?.body ?? '{}')) as {
-        resourceSpans: Array<{ scopeSpans: Array<{ spans: Array<{ traceId: string; spanId: string }> }> }>;
-      };
-      capturedSpans.push(payload.resourceSpans[0].scopeSpans[0].spans[0]);
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
       return new Response('{}', { status: 200 });
     }) as typeof fetch;
 
@@ -1927,7 +1944,13 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
       globalThis.fetch = origFetch;
     }
 
-    expect(capturedSpans).toHaveLength(2);
+    expect(capturedFetches).toHaveLength(2);
+    const capturedSpans = capturedFetches.map((entry) => {
+      const payload = JSON.parse(String(entry.body ?? '{}')) as {
+        resourceSpans: Array<{ scopeSpans: Array<{ spans: Array<{ traceId: string; spanId: string }> }> }>;
+      };
+      return payload.resourceSpans[0].scopeSpans[0].spans[0];
+    });
     expect(capturedSpans[0].spanId).toMatch(/^[0-9a-f]{16}$/);
     expect(capturedSpans[1].spanId).toMatch(/^[0-9a-f]{16}$/);
     expect(capturedSpans[0].spanId).not.toBe(capturedSpans[1].spanId);
@@ -2201,9 +2224,9 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
     // 3. Throwing audit details getter cannot trigger peer OTLP fetch because realm burn latches first, and remaining data still scrubs
     await runCoreRealmScenario(`
       const { TelemetryManager: IsolatedManager, isHardBurned } = core;
-      let fetchCount = 0;
-      globalThis.fetch = async () => {
-        fetchCount += 1;
+      const capturedFetches = [];
+      globalThis.fetch = async (url, init) => {
+        capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
         return { ok: true };
       };
 
@@ -2212,6 +2235,12 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
         otlpEndpoint: 'http://localhost:4318/v1/traces',
         networkEgress: 'allow_otlp',
       });
+      // Positive control: unburned peerOtlpMgr triggers the exact same fetch spy before burn()
+      peerOtlpMgr.startSpan('scan_started', { action: 'scan_started' }).end('OK');
+      await Promise.resolve();
+      assert.equal(capturedFetches.length, 1);
+      capturedFetches.length = 0;
+
       const mgr = new IsolatedManager({ mode: 'memory_only', allowRawPayloads: true });
       mgr.startSpan('scan_started', { secret_note: 'span secret' }).end('OK');
       const spanRef = mgr.getBufferedSpans()[0];
@@ -2231,7 +2260,7 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
 
       assert.throws(() => mgr.burn(), /Audit details getter aborted cleanup/);
       assert.equal(isHardBurned(), true);
-      assert.equal(fetchCount, 0);
+      assert.equal(capturedFetches.length, 0);
       assert.equal(issuedAudit[0].summary, '[REDACTED_AUDIT_SUMMARY]');
       assert.equal(issuedAudit[1].summary, '[REDACTED_AUDIT_SUMMARY]');
       assert.equal(issuedAudit[1].details.secret_note, undefined);
@@ -2257,11 +2286,9 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
   it('R24 Hardening: burn clears standalone MemoryExporter instances and OTLP export forwards registered extension keys', async () => {
     await runCoreRealmScenario(`
       const { MemoryExporter, TelemetryManager: IsolatedManager, isHardBurned } = core;
-      const payloads = [];
-      globalThis.fetch = async (_url, init) => {
-        if (init?.body) {
-          payloads.push(JSON.parse(init.body));
-        }
+      const capturedFetches = [];
+      globalThis.fetch = async (url, init) => {
+        capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
         return { ok: true };
       };
 
@@ -2308,8 +2335,9 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
       mgr.startSpan('scan_started', { line_count: 3, unrecognized_secret: 'drop me' }).end('OK');
       await new Promise((r) => setTimeout(r, 15));
 
-      assert.equal(payloads.length, 1);
-      const attrs = payloads[0].resourceSpans[0].scopeSpans[0].spans[0].attributes;
+      assert.equal(capturedFetches.length, 1);
+      const payload = JSON.parse(String(capturedFetches[0].body));
+      const attrs = payload.resourceSpans[0].scopeSpans[0].spans[0].attributes;
       const lineCountAttr = attrs.find((a) => a.key === 'line_count');
       assert.equal(lineCountAttr?.value?.intValue, 3);
       assert.equal(attrs.find((a) => a.key === 'unrecognized_secret'), undefined);
@@ -3002,19 +3030,17 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
 
   it('CodeRabbit R38: registered wage key gross_pay is redacted across startSpan, end, and OTLP export when allowRawPayloads is false', async () => {
     await runCoreRealmScenario(`
-      const capturedBodies = [];
+      const capturedFetches = [];
       let notifyFetch;
       const twoFetchesDone = new Promise((resolve) => {
         notifyFetch = () => {
-          if (capturedBodies.length >= 2) resolve();
+          if (capturedFetches.length >= 2) resolve();
         };
       });
       const origFetch = globalThis.fetch;
-      globalThis.fetch = async (_url, init) => {
-        if (init && init.body) {
-          capturedBodies.push(JSON.parse(String(init.body)));
-          notifyFetch();
-        }
+      globalThis.fetch = async (url, init) => {
+        capturedFetches.push({ url: String(url), method: init?.method, body: init?.body });
+        notifyFetch();
         return new Response('{}', { status: 200 });
       };
 
@@ -3060,7 +3086,8 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
         );
 
         await twoFetchesDone;
-        assert.equal(capturedBodies.length, 2);
+        assert.equal(capturedFetches.length, 2);
+        const capturedBodies = capturedFetches.map((entry) => JSON.parse(String(entry.body)));
         for (const body of capturedBodies) {
           const serialized = JSON.stringify(body);
           assert.equal(serialized.includes('gross_pay'), false);
@@ -3216,13 +3243,10 @@ describe('@knowthankyew/privacy-telemetry Core Invariants', () => {
     );
 
     const expectedKey = formatTruncatedDigest(oversizedKey);
-    assert.equal(Object.hasOwn(sanitized, oversizedKey), false);
-    assert.equal(sanitized[expectedKey], 'raw_value');
-    assert.equal(sanitized.normal_key, 'ok');
-    assert.equal(
-      Object.keys(sanitized).every((k) => k.length <= 256),
-      true
-    );
+    expect(Object.hasOwn(sanitized, oversizedKey)).toBe(false);
+    expect(sanitized[expectedKey]).toBe('raw_value');
+    expect(sanitized.normal_key).toBe('ok');
+    expect(Object.keys(sanitized).every((k) => k.length <= 256)).toBe(true);
   });
 
   it('CodeRabbit R42 #5 & #6: rejects unreviewed entity noun keys and fails closed on empty/cleartext custom domains', async () => {
