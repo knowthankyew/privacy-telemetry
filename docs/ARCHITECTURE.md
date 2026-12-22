@@ -1,6 +1,6 @@
 <!-- diagram-meta
-  last-validated: 2026-11-24
-  validated-commit: 2fc2bc4
+  last-validated: 2026-12-22
+  validated-commit: cbddc91
   covers: [packages/**]
   generated-by: manual
 -->
